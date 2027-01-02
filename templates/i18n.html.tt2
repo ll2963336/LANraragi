@@ -26,7 +26,6 @@ I18N.LoginRequired = (url) => `[% c.lh("<a href='\${url}'>Login</a> to toggle bo
 
 I18N.BatchOperationStart = "[% c.lh("Started Batch Operation...") %]";
 I18N.BatchSelectionBanner = (n) => `[% c.lh("Displaying \${n} Archives from previous selection.") %]`;
-I18N.BatchSelectionSkipped = (n) => `[% c.lh("Skipped \${n} unavailable items from your previous selection.") %]`;
 I18N.BatchOperationEnd = "[% c.lh("Batch Operation complete!") %]";
 I18N.BatchFailHeader = "[% c.lh("An error occured during batch tagging!") %]";
 I18N.BatchFailBody = "[% c.lh("Please check application logs.") %]";

@@ -1800,9 +1800,6 @@ msgstr "捨棄選擇"
 msgid "Displaying ${n} Archives from previous selection."
 msgstr "正在顯示先前選擇的 ${n} 個檔案。"
 
-msgid "Skipped ${n} unavailable items from your previous selection."
-msgstr "上次選擇中有 ${n} 項已無法存取，已略過。"
-
 msgid "Tankoubons"
 msgstr "單行本"
 

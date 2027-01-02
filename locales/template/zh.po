@@ -1882,9 +1882,6 @@ msgstr "放弃选择"
 msgid "Displaying ${n} Archives from previous selection."
 msgstr "正在显示先前选择中的 ${n} 个档案。"
 
-msgid "Skipped ${n} unavailable items from your previous selection."
-msgstr "上次选择中有 ${n} 项已无法访问，已跳过。"
-
 msgid "Tankoubons"
 msgstr "单行本"
 

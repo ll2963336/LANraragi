@@ -25,12 +25,7 @@ Batch.initializeAll = function () {
     $(document).on("click.server-config", "#server-config", () => LRR.openInNewTab(new LRR.ApiURL("/config")));
     $(document).on("click.plugin-config", "#plugin-config", () => LRR.openInNewTab(new LRR.ApiURL("/config/plugins")));
     $(document).on("click.return", "#return", () => { window.location.href = new LRR.ApiURL("/"); });
-    $(document).on("click.batch-reset-selection", "#batch-reset-selection", () => {
-        localStorage.removeItem("msmSelection");
-        Batch.loadAllArchives();
-    });
-    $(document).on("change.batch-selection", "#archivelist input", updateStartButton);
-    updateStartButton();
+    $(document).on("click.batch-reset-selection", "#batch-reset-selection", Batch.loadAllArchives);
 
     Batch.selectOperation();
     Batch.showOverride();
@@ -43,7 +38,7 @@ Batch.initializeAll = function () {
         try {
             const ids = JSON.parse(msmSelection);
             if (Array.isArray(ids) && ids.length > 0) {
-                Batch.loadSelectionOnly(ids, msmSelection);
+                Batch.loadSelectionOnly(ids);
                 return;
             }
         } catch (e) {
@@ -79,116 +74,91 @@ Batch.showOverride = function () {
     if ($("#override")[0].checked) { $(`.${Batch.currentPlugin}-arg`).show(); }
 };
 
-function updateStartButton() {
-    $("#start-batch").prop("disabled", !document.querySelector("#archivelist input:checked"));
-}
+/**
+ * Load only the archives from the MSM selection, fetching each archive's metadata individually.
+ * Tankoubons are expanded to their constituent archives.
+ * Shows the MSM selection banner and pre-checks all loaded archives.
+ * @param {string[]} ids Array of archive IDs from msmSelection
+ */
+Batch.loadSelectionOnly = function (ids) {
 
-function showArchives(archives, checked) {
-    // 全库可能有数万条记录，集中插入，避免逐行修改页面。
-    const rows = archives.map(({ arcid, title, isnew }) => {
-        const label = LRR.encodeHTML(title) + (isnew === "true" ? " 🆕" : "");
-        return `<li><input type='checkbox' name='archive' id='${arcid}' class='archive' ${checked ? "checked" : ""}><label for='${arcid}'>${label}</label></li>`;
-    });
-    $("#archivelist").html(rows.join(""));
-    $("#no-archives-msg").toggle(!rows.length);
-    $("#arclist-container").show();
-    $("#loading-placeholder").hide();
-    updateStartButton();
-}
+    const tankIds = ids.filter((id) => id.startsWith("TANK_"));
+    const archiveIds = ids.filter((id) => !id.startsWith("TANK_"));
 
-// 只有这两个接口明确返回对象不存在时才跳过。断网、未登录等错误不能清除选择。
-async function loadSelectedItem(id, tank, missing) {
-    const path = tank ? `/api/tankoubons/${id}` : `/api/archives/${id}/metadata`;
-    const response = await fetch(new LRR.ApiURL(path));
-    const data = await response.json();
-    if (response.status === 400 && data.success === 0 && data.operation === (tank ? "get_tankoubon" : "metadata")) {
-        missing.add(id);
-        return null;
-    }
-    if (!response.ok || (tank ? !Array.isArray(data.archives) : data.arcid !== id)) {
-        throw new Error(data.error || response.statusText);
-    }
-    return data;
-}
-
-function showLoadError(error) {
-    console.error(error);
-    $("#loading-placeholder").hide();
-    $("#no-archives-msg").text(I18N.ArchiveListLoadFailure).show();
-    $("#arclist-container").show();
-}
-
-Batch.loadSelectionOnly = async function (ids, savedSelection) {
-    const missing = new Set();
-    const selection = [...new Set(ids)];
-    const tanks = [];
-    const archiveIds = new Set();
-    for (const id of selection) {
-        if (typeof id === "string" && /^TANK_\d{10}$/.test(id)) tanks.push(id);
-        else archiveIds.add(id);
-    }
-
-    try {
-        const groups = await Promise.all(tanks.map((id) => loadSelectedItem(id, true, missing)));
-        // 合订本和单独勾选可能指向同一本书，在发请求前去重。
-        for (const group of groups) {
-            group?.archives.forEach((id) => archiveIds.add(id));
-        }
-        const results = await Promise.all([...archiveIds].map((id) => {
-            if (typeof id === "string" && /^[a-f0-9]{40}$/.test(id)) return loadSelectedItem(id, false, missing);
-            missing.add(id);
-            return null;
+    // Acquire archive IDs from Tanks and merge with directly selected archive IDs, then fetch metadata for each archive ID
+    const tankFetches = tankIds.map((id) =>
+        Server.callAPI(`/api/tankoubons/${id}`, "GET", null, I18N.ArchiveListLoadFailure, (data) => {
+            archiveIds.push(...(data.archives || []));
         }));
-        const archives = results.filter(Boolean);
-        // 单独更新 batch.js 时，旧版服务器可能尚未提供这条译文。
-        const skipped = I18N.BatchSelectionSkipped ?? ((n) => navigator.language.startsWith("zh")
-            ? `上次選擇中有 ${n} 項已無法存取，已略過。` : `Skipped ${n} unavailable items from your previous selection.`);
-        const notice = missing.size ? skipped(missing.size) : "";
 
-        if (archives.length) {
-            showArchives(archives, true);
-            $("#msm-banner-count").text([I18N.BatchSelectionBanner(archives.length), notice].join(" ").trim());
+    Promise.all(tankFetches).then(() => {
+
+        const archiveFetches = archiveIds.map((id) =>
+            Server.callAPI(`/api/archives/${id}/metadata`, "GET", null, null, (data) => data)
+                .catch(() => null),
+        );
+
+        Promise.all(archiveFetches).then((results) => {
+
+            const addedIds = new Set();
+
+            results.forEach((archive) => {
+                if (!archive) return;
+                const arcId = archive.arcid;
+                if (!arcId || addedIds.has(arcId)) return;
+                addedIds.add(arcId);
+                const escapedTitle = LRR.encodeHTML(archive.title) + (archive.isnew === "true" ? " 🆕" : "");
+                const html = `<li><input type='checkbox' name='archive' id='${arcId}' class='archive' checked><label for='${arcId}'>${escapedTitle}</label></li>`;
+                $("#archivelist").append(html);
+            });
+
+            if (addedIds.size > 0) $("#no-archives-msg").hide();
+
+            // Show the MSM selection banner
+            $("#msm-banner-count").text(I18N.BatchSelectionBanner(ids.length));
             $("#msm-banner").show();
-        } else {
-            // 旧选择全部失效或合订本为空时，恢复列表，但不把任务转移到其他档案。
-            const loaded = await Batch.loadAllArchives({ notice: notice || I18N.BatchSelectionBanner(0), precheck: false });
-            if (!loaded) return;
-        }
-
-        // 等待请求期间其他标签页可能已经更新选择，只清理本次读取的旧 ID。
-        if ((missing.size || !archives.length) && localStorage.getItem("msmSelection") === savedSelection) {
-            const remaining = archives.length ? selection.filter((id) => !missing.has(id)) : [];
-            if (remaining.length) localStorage.setItem("msmSelection", JSON.stringify(remaining));
-            else localStorage.removeItem("msmSelection");
-        }
-    } catch (error) {
-        showLoadError(error);
-    }
+        }).finally(() => {
+            $("#arclist-container").show();
+            $("#loading-placeholder").hide();
+        });
+    });
 };
 
-Batch.loadAllArchives = async function ({ notice = "", precheck = true } = {}) {
+/**
+ * Load the full archive list from the API.
+ * Hides the selection banner (if present) and prechecks untagged archives.
+ */
+Batch.loadAllArchives = function () {
     $("#archivelist").empty();
-    updateStartButton();
-    $("#msm-banner").text(notice).toggle(Boolean(notice));
+    $("#no-archives-msg").show();
+    $("#msm-banner").html("");
     $("#arclist-container").hide();
     $("#loading-placeholder").show();
 
-    try {
-        const archives = await Server.callAPISilent("/api/archives", "GET");
-        showArchives(archives, false);
-        $("#check-uncheck").show();
-        if (precheck) {
-            Server.callAPI("/api/archives/untagged", "GET", null, I18N.UntaggedLoadFailure, (ids) => {
-                preCheckInternal(ids);
-                updateStartButton();
+    // Clear selection if present
+    localStorage.removeItem("msmSelection");
+
+    Server.callAPI("/api/archives", "GET", null, I18N.ArchiveListLoadFailure,
+        (data) => {
+            data.forEach((archive) => {
+                const escapedTitle = LRR.encodeHTML(archive.title) + (archive.isnew === "true" ? " 🆕" : "");
+                const html = `<li><input type='checkbox' name='archive' id='${archive.arcid}' class='archive' ><label for='${archive.arcid}'>${escapedTitle}</label></li>`;
+                $("#archivelist").append(html);
             });
-        }
-        return true;
-    } catch (error) {
-        showLoadError(error);
-        return false;
-    }
+
+            if (data.length > 0) $("#no-archives-msg").hide();
+
+            Server.callAPI("/api/archives/untagged", "GET", null, I18N.UntaggedLoadFailure,
+                (data) => { preCheckInternal(data); },
+            );
+        },
+    ).finally(() => {
+        $("#arclist-container").show();
+        $("#check-uncheck").show();
+        $("#loading-placeholder").hide();
+    });
 };
+
 
 function preCheckInternal(ids) {
     ids.forEach((id) => {
@@ -206,7 +176,6 @@ function preCheckInternal(ids) {
  * Pop up a confirm dialog if operation is destructive.
  */
 Batch.startBatchCheck = function () {
-    if (!document.querySelector("#archivelist input:checked")) return;
     if (Batch.currentOperation === "delete") {
         LRR.showPopUp({
             text: I18N.ConfirmArchivesDeletion,
@@ -422,9 +391,10 @@ Batch.endBatch = function (event) {
 };
 
 Batch.checkAll = function () {
-    const hasUnchecked = document.querySelector("#archivelist input:not(:checked)");
-    $("#archivelist input").prop("checked", Boolean(hasUnchecked));
-    updateStartButton();
+    const btn = $("#check-uncheck")[0];
+
+    $(".checklist > * > input:checkbox").prop("checked", btn.checked);
+    btn.checked = !btn.checked;
 };
 
 Batch.scrollLogs = function () {
@@ -437,7 +407,6 @@ Batch.cancelBatch = function () {
 };
 
 Batch.restartBatchUI = function () {
-    updateStartButton();
     $(".tag-options").show();
     $(".job-status").hide();
 };
