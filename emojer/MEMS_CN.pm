@@ -51,7 +51,7 @@ sub plugin_info {
             { type => 'bool', desc => '使用 ExHentai 链接作为来源而不是 E-Hentai 链接' },
             { type => 'string', desc => 'EhTagTranslation项目的JSON数据库文件(db.text.json)的绝对路径' }
         ],
-        oneshot_arg => '文件名必须包含 GID 和 GT。留空按文件名抓取，或输入本次使用的 EH 画廊链接',
+        oneshot_arg => '留空先从文件名、再从标题读取 GID 和 GT，或输入本次使用的 EH 画廊链接',
         cooldown    => 4
     );
 }
@@ -59,13 +59,18 @@ sub plugin_info {
 sub get_tags {
     my ( undef, $info, $japanese, $extra, $use_exhentai, $db_path ) = @_;
 
-    # 每次都校验实际文件名，不从可编辑的标题、目录名或旧 source 标签推断画廊。
+    # 文件名优先。标题可能已经被上次抓取改写，不从目录或旧 source 标签推断画廊。
+    my $identifier = qr/\[GID\s+([1-9]\d*)\s+GT\s+([0-9a-z]+)\]/i;
     my $name = basename( $info->{file_path} // '' );
-    my ( $gid, $token ) = $name =~ /\[GID\s+([1-9]\d*)\s+GT\s+([0-9a-z]+)\]/i;
-    return ( error => '实际文件名缺少有效的 [GID 数字 GT 令牌] 标识，未修改标签。' )
+    my ( $gid, $token ) = $name =~ $identifier;
+    my $origin = 'filename';
+    unless ( defined $gid ) {
+        ( $gid, $token ) = ( $info->{archive_title} // '' ) =~ $identifier;
+        $origin = 'title';
+    }
+    return ( error => '文件名和标题均缺少有效的 [GID 数字 GT 令牌] 标识，未修改标签。' )
       unless defined $gid;
 
-    my $origin = 'filename';
     my $url = $info->{oneshot_param} // '';
     if ( $url =~ /\S/ ) {
         # 保留显式指定画廊的功能，手动链接仅覆盖本次请求。
