@@ -290,6 +290,21 @@ Edit.deleteArchive = function () {
     });
 };
 
+// MEMS_CN 直接覆盖库中的标签。new_tags 只有新增项，无法表达哪些旧标签已删除。
+Edit.syncMemsTags = async function (id) {
+    const { tags } = await Server.callAPISilent(`/api/archives/${id}/metadata`, "GET");
+    if (typeof tags !== "string") throw new Error(I18N.EditFetchTagError);
+
+    const input = $("#tagText");
+    if (Edit.tagInput) {
+        input.val().split(/\s*,\s*/).filter(Boolean).forEach((tag) => Edit.tagInput.remove_tag(tag));
+        tags.split(/\s*,\s*/).filter(Boolean).forEach(Edit.addTag);
+    } else {
+        input.val(tags);
+    }
+    LRR.toast({ heading: I18N.EditMetadataSaved, text: LRR.encodeHTML(tags), icon: "success" });
+};
+
 Edit.getTags = function () {
     Edit.hideTags();
 
@@ -297,7 +312,9 @@ Edit.getTags = function () {
     window.localStorage.setItem("last-plugin-id", pluginID);
     const archivID = $("#archiveID").val();
     const pluginArg = $("#arg").val();
-    Server.callAPI(`/api/plugins/use?plugin=${pluginID}&id=${archivID}&arg=${pluginArg}`, "POST", null, I18N.EditFetchTagError,
+    const replacesTags = pluginID === "memscnplugin";
+    if (replacesTags) $("#save-metadata").prop("disabled", true);
+    return Server.callAPI(`/api/plugins/use?plugin=${pluginID}&id=${archivID}&arg=${encodeURIComponent(pluginArg)}`, "POST", null, I18N.EditFetchTagError,
         (result) => {
             if (result.data.title && result.data.title !== "") {
                 $("#title").val(result.data.title);
@@ -316,6 +333,10 @@ Edit.getTags = function () {
                 });
             }
 
+            if (replacesTags) {
+                // 回读失败时重新加载已保存的档案，避免继续提交旧标签。
+                return Edit.syncMemsTags(archivID).catch(() => window.location.reload());
+            }
             if (result.data.new_tags !== "") {
                 result.data.new_tags.split(/,\s?/).forEach((tag) => {
                     Edit.addTag(tag);
@@ -336,6 +357,7 @@ Edit.getTags = function () {
             }
         },
     ).finally(() => {
+        if (replacesTags) $("#save-metadata").prop("disabled", false);
         Edit.showTags();
     });
 };

@@ -23,9 +23,9 @@ sub plugin_info {
         type        => 'metadata',
         namespace   => 'memscnplugin',
         author      => 'Mayriad & EmoJERJ',
-        version     => '1.4.7',
-        description => 'Accurately retrieves metadata from e-hentai.org using the identifiers appended to the '
-          . 'filenames of archives downloaded by Mayriad\'s EH Master Script, with Chinese tag translation support.',
+        version     => '1.5.0',
+        description => '通过画廊链接或文件名中的 GID 和 GT 获取 EH 元数据，支持中文翻译。'
+          . '成功后只保留原有的 date_added，其余标签全部替换。',
         icon => 'data:image/png;base64,AAABAAEAEBAAAAEAIABoBAAAFgAAACgAAAAQAAAAIAAAAAEAIAAAAAAAAAQAAAAAAAAAAAAAA'
           . 'AAAAAAAAAD///8A////AP///wD///8A////AP///wD///8A////AP///wD///8A////AP///wD///8A////AP///wD///8A////AP///wD'
           . '///8A////AP///wD///8A////AP///wD///8A////AP///wD///8A////AP///wD///8A////AP///wARBmb/EQZm/xEGZv8RBmb/EQZm/'
@@ -51,33 +51,29 @@ sub plugin_info {
             { type => 'bool', desc => '使用 ExHentai 链接作为来源而不是 E-Hentai 链接' },
             { type => 'string', desc => 'EhTagTranslation项目的JSON数据库文件(db.text.json)的绝对路径' }
         ],
-        oneshot_arg => '输入有效的 EH 画廊 URL 以将此 EH 画廊的元数据复制到此 LANraragi 存档',
+        oneshot_arg => '文件名必须包含 GID 和 GT。留空按文件名抓取，或输入本次使用的 EH 画廊链接',
         cooldown    => 4
     );
 }
 
-my $gallery_url = qr{(?:https?://)?(?:e-hentai|exhentai)\.org/g/(\d+)/([0-9a-z]+)(?:[/?#].*)?}i;
-
-# 手动指定的画廊优先。历史数据可能同时包含新旧来源，取最后写入的 EH 链接。
-sub gallery_identifiers {
-    my ($info) = @_;
-    my $url = $info->{oneshot_param} // '';
-    if ( $url =~ /\S/ ) {
-        return ( $1, lc $2 ) if $url =~ /^\s*$gallery_url\s*$/;
-        return;
-    }
-    for my $tag ( reverse split_tags_to_array( $info->{existing_tags} // '' ) ) {
-        return ( $1, lc $2 ) if $tag =~ /^source:\s*$gallery_url$/i;
-    }
-    my $name = basename( $info->{file_path} // '' );
-    return ( $1, lc $2 ) if $name =~ /\[GID\s+(\d+)\s+GT\s+([0-9a-z]+)\]/i;
-    return;
-}
-
 sub get_tags {
     my ( undef, $info, $japanese, $extra, $use_exhentai, $db_path ) = @_;
-    my ( $gid, $token ) = gallery_identifiers($info);
-    return ( error => '未找到有效的 EH 画廊链接或文件名中的 GID 和 GT。' ) unless defined $gid;
+
+    # 每次都校验实际文件名，不从可编辑的标题、目录名或旧 source 标签推断画廊。
+    my $name = basename( $info->{file_path} // '' );
+    my ( $gid, $token ) = $name =~ /\[GID\s+([1-9]\d*)\s+GT\s+([0-9a-z]+)\]/i;
+    return ( error => '实际文件名缺少有效的 [GID 数字 GT 令牌] 标识，未修改标签。' )
+      unless defined $gid;
+
+    my $origin = 'filename';
+    my $url = $info->{oneshot_param} // '';
+    if ( $url =~ /\S/ ) {
+        # 保留显式指定画廊的功能，手动链接仅覆盖本次请求。
+        ( $gid, $token ) = $url =~ m{^\s*(?:https?://)?(?:e-hentai|exhentai)\.org/g/([1-9]\d*)/([0-9a-z]+)(?:[/?#].*)?\s*$}i;
+        return ( error => '手动输入的 EH 画廊链接无效，未修改标签。' ) unless defined $gid;
+        $origin = 'oneshot';
+    }
+    $token = lc $token;
 
     # 同一次 gdata 响应包含标题、标签、分类和评分。侧载时不依赖内置插件的加载顺序。
     require LANraragi::Plugin::Metadata::EHentai;
@@ -109,43 +105,36 @@ sub get_tags {
     # 脚本和直接调用方依赖即时更新。编辑页还要用返回的原始标签生成 new_tags，
     # 否则再次保存会用页面上的旧值覆盖刚抓到的标签。两条路径各应用一次标签规则。
     my $tags = join ', ', uniq @tags;
-    save_tags( $info->{archive_id}, $tags ) if $info->{archive_id};
-    get_plugin_logger()->info("MEMS_CN: fetched gallery $gid, " . scalar(@tags) . " tags");
+    replace_tags( $info->{archive_id}, $tags ) if $info->{archive_id};
+    get_plugin_logger()->info("MEMS_CN: fetched gallery $gid via $origin, " . scalar(@tags) . " tags");
     return ( title => html_unescape($title), tags => $tags );
 }
 
-# 仅替换本次实际获得且未被规则过滤的字段，不影响其他站点的来源或手动标签。
-sub replacement_key {
-    my ($tag) = @_;
-    return 'eh_source' if $tag =~ /^source:\s*$gallery_url$/i;
-    return lc $1 if $tag =~ /^(artist|group|rating|timestamp|uploader):\S/i;
-    return '';
-}
-
-sub save_tags {
+sub replace_tags {
     my ( $id, $tags ) = @_;
     my @incoming = split_tags_to_array($tags);
     if ( LANraragi::Model::Config->enable_tagrules ) {
         my @rules = get_computed_tagrules();
         @incoming = rewrite_tags( \@incoming, \@rules );
     }
-    my %replace = map { replacement_key($_) => 1 } @incoming;
-    delete $replace{''};
+    # 入库时间只取自本地。空响应或规则过滤后仅剩来源等辅助信息时，不清空档案。
+    @incoming = grep { length && !/^date_added:/i } @incoming;
+    die "No usable gallery tags after filtering. Original tags kept.\n"
+      unless grep { !/^(?:source|rating|timestamp|uploader):/i } @incoming;
 
-    # 网络请求结束后才加锁，重新读取当前标签，避免覆盖抓取期间保存的修改。
+    # 只在写入时加锁。一次覆盖整组标签，避免清空和写入之间出现空档。
     my ($locked) = exec_with_lock_pure( ["archive-write:$id"], sub {
         my %archive = get_archive($id);
         die "Archive $id no longer exists.\n" unless $archive{file};
         my @old = split_tags_to_array( redis_decode( $archive{tags} // '' ) );
-        my %fresh = map { $_ => 1 } @incoming;
-        my @keep = grep { !$replace{ replacement_key($_) } || $fresh{$_} } @old;
-        my $merged = join ',', uniq( @keep, @incoming );
-        set_tags( $id, $merged, 0 ) if $merged ne join( ',', @old );
+        my @dates = grep { /^date_added:/i } @old;
+        my $replacement = join ',', uniq( @dates, @incoming );
+        set_tags( $id, $replacement, 0 ) if $replacement ne join( ',', @old );
     } );
     die "Archive $id is being edited. Please retry.\n" unless $locked;
 }
 
-# 沿用原有星级阈值。无评分时不生成 rating，保留本地星级。
+# 沿用原有星级阈值。无评分时新标签中不包含 rating。
 sub rating_to_stars {
     my ($rating) = @_;
     return '' unless defined $rating && $rating =~ /^\d+(?:\.\d+)?$/ && $rating > 0 && $rating <= 5;
